@@ -1,20 +1,29 @@
 #!/usr/bin/env python3
-"""Harbor Rotation - causal hourly paper bot (bars-replay/v1, NDJSON).
+"""Snapback Ledger - causal hourly paper bot (bars-replay/v1, NDJSON).
 
-One continuous score per name, no discrete modes:
-  * relative strength vs the basket median (12h and 36h),
-  * position inside the 48h range (buy pullbacks inside an uptrend,
-    neither chase the exact high nor catch the deepest washout),
-  * tape quality (EMA slope + RSI in a healthy zone).
-Total exposure is a continuous function of basket health (breadth,
-median momentum, median drawdown from the 48h high): near-full when
-the harbor is calm, a small probe when it is rough. Allocation is a
-capped softmax over the top 4-5 names. Rebalancing only happens on
-material score/weight changes (asymmetric band + spacing + incumbent
-bonus), so fees are spent on rotation, not noise. Exits: hard stop,
-trailing stop after a gain, stale-position cut, and a continuous
-equity-drawdown brake. A pacer guarantees the minimum-trades
-guardrail; no new buys in the last bars of the 72-bar window.
+In a volatile memecoin basket, sharp dislocations tend to snap back
+while a healthy grind-up punishes anyone sitting in cash. A
+continuous basket-health exposure engine (near-full when the tape is
+calm, a probe when it is rough) is combined with a dislocation
+ledger:
+
+  * dislocation score per name (vol-scaled z vs the 24h mean, RSI
+    oversold depth, drawdown from the 48h high, fall speed): only a
+    deep dislocation tilts the ranking, and only a deep, basket-wide
+    dislocation may add off-cadence, one stage step at a time;
+  * breadth gate: when many names dislocate at once, exposure is
+    deployed back faster and the free-fall cap lifts in proportion
+    to breadth - staged scale-in, never all-in on the first leg;
+  * trend participation: flatter allocation over 5-6 names, close to
+    equal weight, so a grind-up does not leave the book behind
+    buy-and-hold; basket breadth carries more weight in the health
+    score, so exposure follows participation, not one name's move;
+  * exits: score-confirmed stop, hard stop, trailing stop after a
+    gain, stale cut, equity-DD brake, cooldown after every exit.
+    (Partial take-profit into snapback strength was tested and
+    rejected: it systematically sold the recovery leg.)
+  * anti-churn: asymmetric bands, spacing, incumbent bonus; only
+    staged dislocation adds may move off the rebalance cadence.
 
 Stdlib only, deterministic, long-only, no network.
 """
@@ -23,18 +32,20 @@ import math
 import sys
 
 CAP = 0.245            # per-name target cap (harness cap: 25%)
-BUY_BAND = 0.045       # rebalance buy only beyond 4.5% of equity
+BUY_BAND = 0.035       # rebalance buy only beyond 3.5% of equity
 SELL_BAND = 0.080      # trim only beyond 8.0% (let winners run)
-SPACING = 8            # bars between rebalance orders in one symbol
+SPACING = 8            # bars between ordinary orders in one symbol
+ADD_SPACING = 3        # bars between staged dislocation adds
+STEP = 0.085           # max staged dislocation add, fraction of equity
 MIN_HOLD = 8           # bars before a rebalance sell of a fresh position
 MAX_ORDERS = 10        # internal cap per bar (harness: 16)
 LAST_BUY_SEQ = 65      # no new buys at bar >= 66
-STOP = -0.075          # stop vs average cost (tape-confirmed, see below)
+STOP = -0.075          # stop vs average cost (score-confirmed, see below)
 HARD_STOP = -0.11      # unconditional exit regardless of tape
 TRAIL_ARM = 0.05       # trailing stop arms after +5%
 TRAIL = 0.085          # ... and exits 8.5% below the peak close
 STALE_BARS = 36        # stale cut after 36 bars without progress
-INCUMBENT = 0.35       # score bonus for names already held
+INCUMBENT = 0.50       # score bonus for names already held
 
 
 def _num(x, default=0.0):
@@ -98,6 +109,7 @@ class Bot:
         self.orders_sent = 0
         self.fills_seen = 0
         self.last_order = {}
+        self.last_buy = {}
         self.entry_bar = {}
         self.peak_close = {}
         self.cooldown_until = {}
@@ -159,11 +171,13 @@ class Bot:
                 drawdowns[s] = c[-1] / hi - 1.0 if hi > 0 else 0.0
         med12 = _median(list(rets12.values()))
         med36 = _median(list(rets36.values()))
-        scores = {}
+        scores, disloc, zsc = {}, {}, {}
         for s in self.symbols:
             c = self.history.get(s) or []
             if len(c) < 4:
                 scores[s] = 0.0
+                disloc[s] = 0.0
+                zsc[s] = 0.0
                 continue
             rel12 = rets12.get(s, 0.0) - med12
             rel36 = rets36.get(s, 0.0) - med36
@@ -178,12 +192,33 @@ class Bot:
             rsi = _rsi(c)
             rsi_score = max(-0.5, 0.25 - 0.010 * max(0.0, 45.0 - rsi)
                             - 0.008 * max(0.0, rsi - 68.0))
+            # dislocation: vol-scaled z vs 24h mean, oversold depth,
+            # drawdown from 48h high, fall speed
+            w24 = c[-24:]
+            mean24 = sum(w24) / len(w24)
+            lrets = [math.log(c[i] / c[i - 1])
+                     for i in range(max(1, len(c) - 48), len(c))
+                     if c[i - 1] > 0 and c[i] > 0]
+            if len(lrets) >= 4:
+                mu = sum(lrets) / len(lrets)
+                vol = math.sqrt(sum((r - mu) ** 2 for r in lrets) / len(lrets))
+            else:
+                vol = 0.01
+            vol = max(vol, 0.002)
+            dev = c[-1] / mean24 - 1.0 if mean24 > 0 else 0.0
+            z = dev / (vol * math.sqrt(12.0))
+            zsc[s] = z
+            disloc[s] = (0.85 * _clamp(-z, -1.0, 2.5)
+                         + 0.55 * _clamp((42.0 - rsi) / 22.0, -0.6, 1.6)
+                         + 0.65 * _clamp(-drawdowns.get(s, 0.0) / 0.14, 0.0, 1.8)
+                         + 0.45 * _clamp(-_ret(c, 6) / 0.07, -0.8, 1.6))
             scores[s] = (1.25 * math.tanh(rel12 / 0.040)
                          + 0.80 * math.tanh(rel36 / 0.09)
                          + 0.30 * math.tanh(rets12.get(s, 0.0) / 0.08)
                          + range_score
                          + 0.45 * math.tanh(slope / 0.03)
-                         + rsi_score)
+                         + rsi_score
+                         + 0.30 * max(0.0, math.tanh((disloc[s] - 1.30) / 0.90)))
         # trend efficiency (Kaufman-style, median name): near 0 in chop
         ers = []
         for s in self.symbols:
@@ -197,26 +232,32 @@ class Bot:
         breadth12 = sum(1 for v in rets12.values() if v > 0) / n
         breadth36 = sum(1 for v in rets36.values() if v > 0) / n
         med_dd = _median(list(drawdowns.values()))
-        health = (0.55 * (2.0 * breadth12 - 1.0)
+        breadth_disloc = (sum(1 for s in rets12 if disloc.get(s, 0.0) >= 1.0)
+                          / n)
+        health = (0.65 * (2.0 * breadth12 - 1.0)
                   + 0.25 * (2.0 * breadth36 - 1.0)
                   + 0.65 * math.tanh(med12 / 0.05)
                   + 0.35 * math.tanh(med36 / 0.10)
-                  + 0.50 * math.tanh(med_dd / 0.08))
-        return scores, health, med12, efficiency
+                  + 0.30 * math.tanh(med_dd / 0.08))
+        return scores, health, med12, efficiency, disloc, zsc, breadth_disloc
 
-    def _target_exposure(self, health, med12, dd):
-        raw = 0.12 + 0.87 / (1.0 + math.exp(-(2.2 * health + 0.35)))
-        if med12 < -0.08:            # basket in free fall: probe only
-            raw = min(raw, 0.25)
+    def _target_exposure(self, health, med12, dd, breadth_disloc):
+        raw = 0.15 + 0.84 / (1.0 + math.exp(-(2.2 * health + 0.55)))
+        if med12 < -0.08:
+            # free fall: probe only, unless the washout is basket-
+            # wide - then deploy in proportion to breadth
+            raw = min(raw, 0.28 + 0.20 * breadth_disloc)
         # continuous equity-drawdown brake
         if dd > 0.08:
             brake = max(0.12, 1.0 - (dd - 0.08) / 0.08 * 0.65)
             raw *= brake
         if self.exposure is None:
             self.exposure = raw
-        elif abs(raw - self.exposure) >= 0.10:   # deadband vs noise
-            # exits faster than entries, both gradual
-            step = _clamp(raw - self.exposure, -0.26, 0.16)
+        elif abs(raw - self.exposure) >= 0.07:   # deadband vs noise
+            # exits faster than entries; re-entry into a basket-wide
+            # washout is faster, still staged
+            up = 0.20 if breadth_disloc >= 0.5 else 0.16
+            step = _clamp(raw - self.exposure, -0.26, up)
             self.exposure += step
         return _clamp(self.exposure, 0.0, 0.98)
 
@@ -252,14 +293,15 @@ class Bot:
 
         self.peak_equity = max(self.peak_equity, equity)
         dd = 1.0 - equity / self.peak_equity if self.peak_equity else 0.0
-        raw_scores, health, med12, efficiency = self._scores()
+        (raw_scores, health, med12, efficiency,
+         disloc, zsc, breadth_disloc) = self._scores()
         # smooth scores so hourly noise does not swing target weights
         scores = {}
         for s, v in raw_scores.items():
             prev = self.smooth_score.get(s)
             scores[s] = v if prev is None else prev + 0.30 * (v - prev)
             self.smooth_score[s] = scores[s]
-        exposure = self._target_exposure(health, med12, dd)
+        exposure = self._target_exposure(health, med12, dd, breadth_disloc)
 
         for s in list(self.entry_bar):
             if s not in positions:
@@ -280,13 +322,13 @@ class Bot:
         # ranked candidates with incumbent bonus
         ranked = sorted(self.symbols,
                         key=lambda s: (-(scores[s] + (INCUMBENT if s in positions else 0.0)), s))
-        n_names = 4 if exposure >= 0.92 else 5
+        n_names = 5 if exposure >= 0.92 else 6
         chosen = [s for s in ranked[:n_names] if scores[s] > -0.85]
         if not chosen:
             chosen = ranked[:1]
         # capped softmax allocation
         top = max(scores[s] for s in chosen)
-        weights = {s: math.exp(0.80 * (scores[s] - top)) for s in chosen}
+        weights = {s: math.exp(0.35 * (scores[s] - top)) for s in chosen}
         target = {}
         remaining = exposure
         pool = list(chosen)
@@ -316,7 +358,7 @@ class Bot:
             if units <= 0:
                 return False
             self.counter += 1
-            orders.append({"side": "sell", "client_id": "hr%d" % self.counter,
+            orders.append({"side": "sell", "client_id": "sl%d" % self.counter,
                            "symbol": sym, "qty": str(units),
                            "max_slippage_bps": 60})
             self.last_order[sym] = seq
@@ -326,11 +368,12 @@ class Bot:
             if notional < 25.0 or int(notional * q) < 1000000:
                 return False
             self.counter += 1
-            orders.append({"side": "buy", "client_id": "hr%d" % self.counter,
+            orders.append({"side": "buy", "client_id": "sl%d" % self.counter,
                            "symbol": sym,
                            "notional_quote_units": str(int(notional * q)),
                            "max_slippage_bps": 60})
             self.last_order[sym] = seq
+            self.last_buy[sym] = seq
             return True
 
         sold = set()
@@ -346,11 +389,11 @@ class Bot:
             held = seq - self.entry_bar.get(s, seq)
             reason = None
             if gain <= HARD_STOP or (gain <= STOP and scores[s] < 0.0):
-                reason = 10
+                reason = 12
             elif gain >= TRAIL_ARM and peak > 0 and c[-1] / peak - 1.0 <= -TRAIL:
-                reason = 3
+                reason = 6
             elif held >= STALE_BARS and gain < -0.01 and scores[s] < -0.2:
-                reason = 4
+                reason = 8
             if reason is not None and sell(s):
                 sold.add(s)
                 self.cooldown_until[s] = seq + reason
@@ -370,7 +413,7 @@ class Bot:
             held = seq - self.entry_bar.get(s, seq)
             if held < MIN_HOLD or not spacing_ok(s):
                 continue
-            if scores[s] < cutoff - 0.70 or scores[s] < -0.8:
+            if scores[s] < cutoff - 0.90 or scores[s] < -0.8:
                 if sell(s):
                     sold.add(s)
             elif (scores[s] < cutoff - 0.35
@@ -389,30 +432,46 @@ class Bot:
                 if frac > 0.05 and -diff * equity >= 30.0 and sell(s, frac):
                     sold.add(s)
 
-        # 4) buys toward target, largest gap first, cash-limited
+        # 4) buys toward target, largest gap first, cash-limited.
+        # Ordinary buys run on cadence; a deep dislocation may add
+        # off-cadence, but only one stage step at a time.
         cash_left = cash * 0.98
-        if seq <= LAST_BUY_SEQ and rebalance_ok:
+        if seq <= LAST_BUY_SEQ:
             gaps = sorted(chosen,
                           key=lambda s: (-(target.get(s, 0.0) - current.get(s, 0.0)), s))
             for s in gaps:
                 if len(orders) >= MAX_ORDERS or cash_left < 25.0:
                     break
-                if s in sold or not spacing_ok(s):
+                if s in sold:
                     continue
                 if seq < self.cooldown_until.get(s, -1):
                     continue
                 diff = target.get(s, 0.0) - current.get(s, 0.0)
                 fresh = s not in positions
-                if diff <= (0.03 if fresh else buy_band):
+                disloc_add = disloc[s] >= 1.80 and breadth_disloc >= 0.5
+                if disloc_add and not rebalance_ok:
+                    if diff <= 0.035:
+                        continue
+                    if seq - self.last_buy.get(s, -99) < ADD_SPACING:
+                        continue
+                    step_cap = min(diff, STEP)
+                elif rebalance_ok:
+                    if not spacing_ok(s):
+                        continue
+                    if diff <= (0.03 if fresh else buy_band):
+                        continue
+                    step_cap = diff
+                else:
                     continue
-                notional = min(diff * equity, cash_left)
+                room = (CAP - current.get(s, 0.0)) * equity
+                notional = min(step_cap * equity, cash_left, room)
                 if buy(s, notional):
                     cash_left -= notional
 
         # 5) pacer: keep the >=8-trades guardrail comfortably in reach
         projected = self.orders_sent + len(orders)
         if (not orders and seq >= 24 and seq <= LAST_BUY_SEQ
-                and projected < 12 and (66 - seq) <= (12 - projected) * 6):
+                and projected < 14 and (66 - seq) <= (14 - projected) * 5):
             best = ranked[0]
             if (best not in sold and spacing_ok(best)
                     and seq >= self.cooldown_until.get(best, -1)

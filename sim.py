@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local harness replica for Harbor Rotation (main.py).
+"""Local harness replica for Snapback Ledger (main.py).
 
 Drives the bot as a subprocess over the real NDJSON protocol:
 hello (72 warmup bars) + 72 live batches + done. Orders fill at the
